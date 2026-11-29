@@ -1,0 +1,81 @@
+/* Tones: --tone is the accent of one card, --tone-soft its tinted background. */
+.dashboard .tone-indigo { --tone: #4f46e5; }
+.dashboard .tone-blue   { --tone: #2f7cf6; }
+.dashboard .tone-orange { --tone: #f08a1c; }
+.dashboard .tone-green  { --tone: #189a58; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .dashboard .tone-indigo { --tone: #a5b4fc; }
+  :root:not([data-theme="light"]) .dashboard .tone-blue   { --tone: #7fb0ff; }
+  :root:not([data-theme="light"]) .dashboard .tone-orange { --tone: #ffb25e; }
+  :root:not([data-theme="light"]) .dashboard .tone-green  { --tone: #6fd99b; }
+}
+:root[data-theme="dark"] .dashboard .tone-indigo { --tone: #a5b4fc; }
+:root[data-theme="dark"] .dashboard .tone-blue   { --tone: #7fb0ff; }
+:root[data-theme="dark"] .dashboard .tone-orange { --tone: #ffb25e; }
+:root[data-theme="dark"] .dashboard .tone-green  { --tone: #6fd99b; }
+.dashboard [class*="tone-"] { --tone-soft: color-mix(in srgb, var(--tone) 13%, transparent); }
+
+/* page header: title with a subtitle underneath */
+.dashboard .page-head { align-items: flex-end; margin-bottom: 20px; }
+.dashboard .page-title h1 { font-size: 26px; }
+.dashboard .page-sub { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+
+/* round tinted icon badge shared by metric cards and panels */
+.dashboard .dash-icon {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  place-items: center;
+  border-radius: 9px;
+  background: var(--tone-soft);
+  color: var(--tone);
+}
+.dashboard .dash-icon svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* summary cards */
+.dashboard .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.dashboard .metric { display: flex; flex-direction: column; padding: 16px 18px 14px; }
+.dashboard .metric-head { display: flex; align-items: center; gap: 9px; }
+.dashboard .metric .k { color: var(--ink); font-size: 12.5px; font-weight: 600; }
+.dashboard .metric .v { margin-top: 14px; font-size: 26px; font-weight: 680; letter-spacing: -0.03em; line-height: 1.2; overflow-wrap: anywhere; }
+.dashboard .metric .v.v-wrap { font-size: 20px; }
+.dashboard .metric .note {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--tone);
+  font-size: 12px;
+  font-weight: 500;
+}
+.dashboard .metric .v + .note { margin-top: 14px; }
+
+/* panels */
+.dashboard .groups { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 0; }
+.dashboard .dash-panel { padding: 16px 18px 18px; }
+.dashboard .panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.dashboard .panel-head h2 { margin: 0; color: var(--ink); font-size: 15px; font-weight: 650; }
+.dashboard .panel-sub { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.dashboard .panel-value { font-size: 20px; font-weight: 680; letter-spacing: -0.02em; }
+.dashboard .dash-panel .row { align-items: baseline; padding: 7px 0; }
+.dashboard .dash-panel .row + .row { border-top: 1px solid var(--line); }
+.dashboard .dash-panel .meter { background: var(--tone-soft); }
+.dashboard .dash-panel .meter > i { background: var(--tone); transition: width 0.3s; }
+
+/* storage */
+.dashboard .storage-summary { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.dashboard .storage-summary-label { color: var(--muted); font-size: 12px; }
+.dashboard .storage-total-value { font-size: 20px; font-weight: 680; letter-spacing: -0.02em; text-align: right; }
+.dashboard .storage-card > .meter { margin-top: 8px; }
+.dashboard .storage-pools { margin-top: 12px; }
+.dashboard .storage-pool { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 8px 0 0; border-top: 1px solid var(--line); font-size: 12px; }
+.dashboard .storage-pool + .storage-pool { margin-top: 8px; }
+.dashboard .storage-pool strong { font-weight: 600; }
+.dashboard .storage-pool span { color: var(--muted); white-space: nowrap; }
+
+@media (max-width: 1100px) {
+  .dashboard .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .dashboard .metrics, .dashboard .groups { grid-template-columns: 1fr; }
+}

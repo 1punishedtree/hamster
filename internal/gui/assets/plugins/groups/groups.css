@@ -1,0 +1,6 @@
+.groups-page .checks { display: flex; flex-direction: column; gap: 6px; }
+.groups-page .foot { display: flex; justify-content: flex-end; margin-top: 12px; }
+.groups-page .split { align-items: start; }
+.groups-page .pane-card .name { margin-bottom: 10px; color: var(--muted); font-weight: 500; }
+.groups-page .checks .item { padding: 8px 10px; border-radius: 10px; cursor: pointer; }
+.groups-page .checks input { accent-color: var(--accent); }

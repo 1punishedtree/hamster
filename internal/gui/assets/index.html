@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hamster</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <p id="boot" class="boot" data-i18n="boot.connecting">正在连接…</p>
+  <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+  <section id="login" class="login-screen" hidden></section>
+  <div id="shell" class="shell" hidden>
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="brand-mark" src="app-icon.png" alt="" aria-hidden="true">
+        <span>Hamster</span>
+      </div>
+      <nav id="nav" aria-label="功能" data-i18n-aria="nav.aria">
+        <div class="nav-group">
+          <button type="button" class="nav-item" data-plugin="dashboard">
+            <span class="nav-icon" data-icon="gauge"></span><span class="nav-text" data-i18n="nav.dashboard">概览</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <p class="nav-label" data-i18n="nav.filesGroup">文件</p>
+          <button type="button" class="nav-item" data-plugin="files">
+            <span class="nav-icon" data-icon="folder"></span><span class="nav-text" data-i18n="nav.files">文件</span>
+          </button>
+          <button type="button" class="nav-item" data-plugin="files" data-path="/home/Photos">
+            <span class="nav-icon" data-icon="image"></span><span class="nav-text" data-i18n="nav.photos">照片</span>
+          </button>
+          <button type="button" class="nav-item" data-plugin="files" data-path="/home/Books">
+            <span class="nav-icon" data-icon="book"></span><span class="nav-text" data-i18n="nav.books">书籍</span>
+          </button>
+          <button type="button" class="nav-item" data-plugin="files" data-path="/home/Music">
+            <span class="nav-icon" data-icon="music"></span><span class="nav-text" data-i18n="nav.music">音乐</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <p class="nav-label" data-i18n="nav.accountsGroup">账号与权限</p>
+          <button type="button" class="nav-item" data-plugin="users">
+            <span class="nav-icon" data-icon="users"></span><span class="nav-text" data-i18n="nav.users">用户</span>
+          </button>
+          <button type="button" class="nav-item" data-plugin="groups">
+            <span class="nav-icon" data-icon="groups"></span><span class="nav-text" data-i18n="nav.groups">群组</span>
+          </button>
+          <button type="button" class="nav-item" data-plugin="shares">
+            <span class="nav-icon" data-icon="lock"></span><span class="nav-text" data-i18n="nav.shares">共享权限</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <p class="nav-label" data-i18n="nav.appsGroup">应用</p>
+          <button type="button" class="nav-item" data-plugin="docker">
+            <span class="nav-icon" data-icon="box"></span><span class="nav-text" data-i18n="nav.docker">Docker</span>
+          </button>
+        </div>
+      </nav>
+      <div class="account-area" id="account-area">
+        <div class="account-menu" id="account-menu" role="menu" hidden>
+          <button type="button" class="account-menu-item" data-profile-action="settings" role="menuitem" data-i18n="menu.settings">设置</button>
+          <button type="button" class="account-menu-item danger" data-profile-action="logout" role="menuitem" data-i18n="menu.logout">退出登录</button>
+          <p class="account-menu-error" id="account-menu-error" aria-live="polite"></p>
+        </div>
+        <button type="button" class="account-button" id="account-button" aria-haspopup="menu" aria-expanded="false">
+          <span class="account-avatar" id="account-avatar" aria-hidden="true">?</span>
+          <span class="account-details">
+            <span class="account-name" id="account-name">未登录</span>
+            <span class="account-subtitle" id="account-subtitle">DSM 账号</span>
+          </span>
+          <span class="account-chevron" aria-hidden="true">⌃</span>
+        </button>
+      </div>
+    </aside>
+    <main id="view" class="view"></main>
+  </div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

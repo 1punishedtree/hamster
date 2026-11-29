@@ -1,0 +1,7 @@
+.shares-page select { min-width: 180px; }
+.shares-page .share-row { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.shares-page .split { align-items: start; }
+.shares-page .share-row { padding: 10px 2px; }
+.shares-page .share-row:last-child { border-bottom: 0; }
+.shares-page .share-row .name { font-weight: 600; }
+.shares-page .share-row .meta { color: var(--muted); font-size: 12px; }
