@@ -3,6 +3,7 @@ package dsm
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -12,11 +13,43 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const copyChunk = 1 << 20
+
+// Pacer pauses a transfer between chunks. Wait blocks while paused and returns
+// ctx.Err() when the caller cancels. PauseSignal is closed when a pause starts
+// so an in-flight request can be stopped and later resumed.
+type Pacer interface {
+	Paused() bool
+	Wait(context.Context) error
+	PauseSignal() <-chan struct{}
+}
+
+func waitPace(ctx context.Context, pacer Pacer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pacer == nil {
+		return nil
+	}
+	return pacer.Wait(ctx)
+}
+
+// pauseInterrupted reports that err happened because the transfer was paused
+// (or its request was cancelled for a pause), not because the caller gave up.
+func pauseInterrupted(err error, parent, request context.Context, pacer Pacer) bool {
+	if err == nil || parent.Err() != nil || pacer == nil {
+		return false
+	}
+	if pacer.Paused() {
+		return true
+	}
+	return request.Err() != nil && errors.Is(err, context.Canceled)
+}
 
 // DownloadBytes fetches a bounded response into memory. Non-2xx is an HTTPError.
 func (c *Client) DownloadBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
@@ -67,32 +100,26 @@ func (c *Client) DownloadStream(ctx context.Context, rawURL, rangeHeader string)
 // Download fetches rawURL into a unique temp file. Non-2xx is an HTTPError.
 // A 2xx JSON error document is still saved; DSM sometimes does that.
 // filename is the last path component of Content-Disposition, or "download".
-func (c *Client) Download(ctx context.Context, rawURL string, progress func(float64)) (tempPath, filename string, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
+// A non-nil pacer can pause between chunks. The next request resumes with Range
+// when the server accepts it, and starts over when the server returns 200.
+func (c *Client) Download(ctx context.Context, rawURL string, progress func(float64), pacer Pacer) (string, string, error) {
+	var (
+		file     *os.File
+		tempPath string
+		filename = "download"
+		received int64
+		expected int64 = -1
+		last     time.Time
+	)
+	fail := func(err error) (string, string, error) {
+		if file != nil {
+			file.Close()
+		}
+		if tempPath != "" {
+			os.Remove(tempPath)
+		}
 		return "", "", err
 	}
-	res, err := c.transfer().Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, res.Body)
-		return "", "", &HTTPError{Status: res.StatusCode}
-	}
-	filename = filenameFromHeader(res.Header.Get("Content-Disposition"))
-	tempPath = filepath.Join(os.TempDir(), "Hamster-"+newID()+"-"+filename)
-	file, err := os.Create(tempPath)
-	if err != nil {
-		return "", "", err
-	}
-	defer file.Close()
-
-	expected := res.ContentLength
-	var received int64
-	buf := make([]byte, copyChunk)
-	var last time.Time
 	report := func(done bool) {
 		if progress == nil {
 			return
@@ -105,43 +132,169 @@ func (c *Client) Download(ctx context.Context, rawURL string, progress func(floa
 			return
 		}
 		now := time.Now()
-		if now.Sub(last) < 120*time.Millisecond {
+		if received < expected && now.Sub(last) < 120*time.Millisecond {
 			return
 		}
 		last = now
-		progress(float64(received) / float64(expected))
+		value := float64(received) / float64(expected)
+		if value > 1 {
+			value = 1
+		}
+		progress(value)
 	}
+
 	for {
-		if err := ctx.Err(); err != nil {
-			_ = os.Remove(tempPath)
-			return "", "", err
+		if err := waitPace(ctx, pacer); err != nil {
+			return fail(err)
 		}
-		n, readErr := res.Body.Read(buf)
-		if n > 0 {
-			if _, err := file.Write(buf[:n]); err != nil {
-				_ = os.Remove(tempPath)
-				return "", "", err
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		if pacer != nil {
+			signal := pacer.PauseSignal()
+			go func() {
+				select {
+				case <-reqCtx.Done():
+				case <-signal:
+					cancelReq()
+				}
+			}()
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			cancelReq()
+			return fail(err)
+		}
+		if received > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", received))
+		}
+		res, err := c.transfer().Do(req)
+		if err != nil {
+			cancelReq()
+			if pauseInterrupted(err, ctx, reqCtx, pacer) {
+				continue
 			}
-			received += int64(n)
-			report(false)
+			return fail(err)
 		}
-		if readErr == io.EOF {
-			break
+
+		status := res.StatusCode
+		switch {
+		case received > 0 && status == http.StatusOK:
+			if err := file.Truncate(0); err != nil {
+				res.Body.Close()
+				cancelReq()
+				return fail(err)
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				res.Body.Close()
+				cancelReq()
+				return fail(err)
+			}
+			received = 0
+			if res.ContentLength >= 0 {
+				expected = res.ContentLength
+			}
+		case status == http.StatusPartialContent:
+			if total, ok := totalFromContentRange(res.Header.Get("Content-Range")); ok {
+				expected = total
+			} else if res.ContentLength >= 0 {
+				expected = received + res.ContentLength
+			}
+		case status < 200 || status >= 300:
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			cancelReq()
+			return fail(&HTTPError{Status: status})
+		default:
+			if res.ContentLength >= 0 {
+				expected = res.ContentLength
+			}
 		}
-		if readErr != nil {
-			_ = os.Remove(tempPath)
-			return "", "", readErr
+
+		if file == nil {
+			filename = filenameFromHeader(res.Header.Get("Content-Disposition"))
+			tempPath = filepath.Join(os.TempDir(), "Hamster-"+newID()+"-"+filename)
+			file, err = os.Create(tempPath)
+			if err != nil {
+				res.Body.Close()
+				cancelReq()
+				return fail(err)
+			}
+		}
+
+		buf := make([]byte, copyChunk)
+		stopped := false
+		for {
+			if ctx.Err() != nil {
+				res.Body.Close()
+				cancelReq()
+				return fail(ctx.Err())
+			}
+			if pacer != nil && pacer.Paused() {
+				stopped = true
+				break
+			}
+			n, readErr := res.Body.Read(buf)
+			if n > 0 {
+				if _, err := file.Write(buf[:n]); err != nil {
+					res.Body.Close()
+					cancelReq()
+					return fail(err)
+				}
+				received += int64(n)
+				report(false)
+			}
+			if readErr == io.EOF {
+				res.Body.Close()
+				cancelReq()
+				if err := file.Close(); err != nil {
+					os.Remove(tempPath)
+					return "", "", err
+				}
+				report(true)
+				return tempPath, filename, nil
+			}
+			if readErr != nil {
+				if pauseInterrupted(readErr, ctx, reqCtx, pacer) {
+					stopped = true
+					break
+				}
+				res.Body.Close()
+				cancelReq()
+				return fail(readErr)
+			}
+		}
+		res.Body.Close()
+		cancelReq()
+		if !stopped {
+			return fail(errors.New("download stopped"))
 		}
 	}
-	report(true)
-	return tempPath, filename, nil
+}
+
+func totalFromContentRange(header string) (int64, bool) {
+	header = strings.TrimSpace(header)
+	if len(header) < len("bytes 0-0/0") || !strings.EqualFold(header[:len("bytes")], "bytes") {
+		return 0, false
+	}
+	slash := strings.LastIndex(header, "/")
+	if slash < 0 || slash+1 >= len(header) {
+		return 0, false
+	}
+	total := header[slash+1:]
+	if total == "*" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(total, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // Upload builds a multipart body on disk and POSTs it. Fields are sorted by key.
 // The file part is always named "file" and comes last.
-func (c *Client) Upload(ctx context.Context, rawURL, filePath string, fields map[string]string, progress func(float64)) ([]byte, error) {
+func (c *Client) Upload(ctx context.Context, rawURL, filePath string, fields map[string]string, progress func(float64), pacer Pacer) ([]byte, error) {
 	fileName := filepath.Base(filePath)
-	bodyPath, err := writeMultipart(ctx, filePath, fileName, fields)
+	bodyPath, err := writeMultipart(ctx, filePath, fileName, fields, pacer)
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +311,11 @@ func (c *Client) Upload(ctx context.Context, rawURL, filePath string, fields map
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, &progressReader{
+		ctx:      ctx,
 		r:        body,
 		total:    info.Size(),
 		progress: progress,
+		pacer:    pacer,
 	})
 	if err != nil {
 		return nil, err
@@ -168,7 +323,16 @@ func (c *Client) Upload(ctx context.Context, rawURL, filePath string, fields map
 	req.ContentLength = info.Size()
 	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundaryFrom(bodyPath))
 
-	res, err := c.transfer().Do(req)
+	// A pause blocks inside the request body. The client's overall timeout would
+	// count that idle time and abort a long pause, so a paced upload has none.
+	// Cancelling ctx still stops it.
+	client := c.transfer()
+	if pacer != nil {
+		paced := *client
+		paced.Timeout = 0
+		client = &paced
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +361,7 @@ func (c *Client) transfer() *http.Client {
 
 // boundary is stored next to the temp file as a sidecar name: the file is
 // "{temp}/{boundary}.body" so the request can repeat the same boundary.
-func writeMultipart(ctx context.Context, filePath, fileName string, fields map[string]string) (string, error) {
+func writeMultipart(ctx context.Context, filePath, fileName string, fields map[string]string, pacer Pacer) (string, error) {
 	boundary := "Boundary-" + newID()
 	bodyPath := filepath.Join(os.TempDir(), boundary+".body")
 	out, err := os.Create(bodyPath)
@@ -218,14 +382,14 @@ func writeMultipart(ctx context.Context, filePath, fileName string, fields map[s
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if err := ctx.Err(); err != nil {
+		if err := waitPace(ctx, pacer); err != nil {
 			return "", err
 		}
 		if err := writeField(out, boundary, key, fields[key]); err != nil {
 			return "", err
 		}
 	}
-	if err := writeFilePart(ctx, out, boundary, filePath, fileName); err != nil {
+	if err := writeFilePart(ctx, out, boundary, filePath, fileName, pacer); err != nil {
 		return "", err
 	}
 	if _, err := fmt.Fprintf(out, "--%s--\r\n", boundary); err != nil {
@@ -245,7 +409,7 @@ func writeField(w io.Writer, boundary, key, value string) error {
 	return err
 }
 
-func writeFilePart(ctx context.Context, w io.Writer, boundary, filePath, fileName string) error {
+func writeFilePart(ctx context.Context, w io.Writer, boundary, filePath, fileName string, pacer Pacer) error {
 	if _, err := fmt.Fprintf(w, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n", boundary, escapeDisp(fileName)); err != nil {
 		return err
 	}
@@ -256,7 +420,7 @@ func writeFilePart(ctx context.Context, w io.Writer, boundary, filePath, fileNam
 	defer in.Close()
 	buf := make([]byte, copyChunk)
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := waitPace(ctx, pacer); err != nil {
 			return err
 		}
 		n, readErr := in.Read(buf)
@@ -336,14 +500,21 @@ func filenameFromHeader(header string) string {
 }
 
 type progressReader struct {
+	ctx      context.Context
 	r        io.Reader
 	total    int64
 	sent     int64
 	last     time.Time
 	progress func(float64)
+	pacer    Pacer
 }
 
 func (p *progressReader) Read(buf []byte) (int, error) {
+	if p.ctx != nil {
+		if err := waitPace(p.ctx, p.pacer); err != nil {
+			return 0, err
+		}
+	}
 	n, err := p.r.Read(buf)
 	if n > 0 && p.progress != nil && p.total > 0 {
 		p.sent += int64(n)

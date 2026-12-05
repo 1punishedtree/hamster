@@ -16,6 +16,8 @@ A desktop app built with Go + Wails v3, managing Synology DSM with plain HTML, C
 
 English · [简体中文](README.zh-CN.md)
 
+<img src="assets/screenshot-overview.png" width="880" alt="Hamster overview">
+
 </div>
 
 ## Who is Hamster for?

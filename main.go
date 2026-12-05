@@ -33,6 +33,7 @@ func main() {
 		Height:          740,
 		MinWidth:        880,
 		MinHeight:       560,
+		EnableFileDrop:  true,
 		URL:             "/",
 		DevToolsEnabled: true,
 		Mac: application.MacWindow{
@@ -48,6 +49,11 @@ func main() {
 	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
 		window.Hide()
 		event.Cancel()
+	})
+	window.OnWindowEvent(events.Common.WindowFilesDropped, func(event *application.WindowEvent) {
+		app.Event.Emit("hamster:files-dropped", map[string]any{
+			"files": event.Context().DroppedFiles(),
+		})
 	})
 
 	if err := app.Run(); err != nil {

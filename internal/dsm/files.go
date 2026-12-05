@@ -151,7 +151,7 @@ func (c *Client) UploadURL(sid string) (string, error) {
 	}
 	items := [][2]string{
 		{"api", "SYNO.FileStation.Upload"},
-		{"version", "3"},
+		{"version", "2"},
 		{"method", "upload"},
 		{"_sid", sid},
 	}
@@ -159,16 +159,16 @@ func (c *Client) UploadURL(sid string) (string, error) {
 }
 
 // UploadFile posts one file. The decoded envelope is returned even when Success is false.
-func (c *Client) UploadFile(ctx context.Context, sid, filePath, destFolder string, overwrite, createParents bool, progress func(float64)) (Envelope, error) {
+func (c *Client) UploadFile(ctx context.Context, sid, filePath, destFolder string, overwrite, createParents bool, progress func(float64), pacer Pacer) (Envelope, error) {
 	target, err := c.UploadURL(sid)
 	if err != nil {
 		return Envelope{}, err
 	}
 	body, err := c.Upload(ctx, target, filePath, map[string]string{
-		"dest_folder_path": destFolder,
-		"overwrite":        strconv.FormatBool(overwrite),
-		"create_parents":   strconv.FormatBool(createParents),
-	}, progress)
+		"path":           destFolder,
+		"overwrite":      strconv.FormatBool(overwrite),
+		"create_parents": strconv.FormatBool(createParents),
+	}, progress, pacer)
 	if err != nil {
 		return Envelope{}, err
 	}

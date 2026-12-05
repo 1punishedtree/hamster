@@ -77,7 +77,9 @@ function invalidateFolderSizes(path) {
 
 export default {
   unmount() {
+    document.querySelector("#shell")?.removeAttribute("data-file-drop-target");
     this.stopListening?.();
+    this.stopDropListening?.();
     this.inflight?.cancel?.();
     this.previewTask?.cancel?.();
     this.bookReader?.close();
@@ -97,6 +99,7 @@ export default {
     this.thumbnailQueue = null;
   },
   async mount(root, options = {}) {
+    document.querySelector("#shell")?.setAttribute("data-file-drop-target", "");
     const stack = pathStack(options.path || "/");
     const selected = new Set();
     let items = [];
@@ -117,11 +120,31 @@ export default {
 
     const heading = h("h1", { class: "file-title" }, [t("files.all")]);
     const countLabel = h("span", { class: "file-count" }, [t("files.count", { n: 0 })]);
+    const transferProgressName = h("span", { class: "file-transfer-progress-name" });
+    const transferRing = h("span", { class: "file-transfer-ring" });
+    transferRing.innerHTML = '<svg viewBox="0 0 36 36" aria-hidden="true"><circle class="file-transfer-ring-track" cx="18" cy="18" r="15.5" pathLength="100"></circle><circle class="file-transfer-ring-value" cx="18" cy="18" r="15.5" pathLength="100"></circle></svg>';
+    const transferRingValue = transferRing.querySelector(".file-transfer-ring-value");
+    const transferRingLabel = h("span", { class: "file-transfer-ring-label" }, ["0%"]);
+    transferRing.append(transferRingLabel);
+    const transferPause = h("button", { class: "file-transfer-control", type: "button" }, [t("files.pauseTransfer")]);
+    const transferCancel = h("button", {
+      class: "file-transfer-control file-transfer-cancel",
+      type: "button",
+      "aria-label": t("files.cancelTransfer"),
+    }, [t("common.cancel")]);
+    const transferProgress = h("div", {
+      class: "file-transfer-progress",
+      role: "progressbar",
+      "aria-label": t("files.transferProgress"),
+      "aria-valuemin": 0,
+      "aria-valuemax": 100,
+      "aria-valuenow": 0,
+    }, [transferProgressName, transferRing, transferPause, transferCancel]);
+    transferProgress.hidden = true;
+    let transferSeq = 0;
     const listToggle = h("button", { class: "file-view-toggle active", type: "button", "aria-label": t("files.listView"), "aria-pressed": "true" }, ["☷"]);
     const gridToggle = h("button", { class: "file-view-toggle", type: "button", "aria-label": t("files.gridView"), "aria-pressed": "false" }, ["▦"]);
 
-    const banner = h("div", { class: "banner file-transfer-banner" });
-    banner.hidden = true;
     const upload = h("button", { class: "file-action", type: "button" }, [t("files.upload")]);
     const download = h("button", { class: "file-action", type: "button" }, [t("files.download")]);
     const rename = h("button", { class: "file-action", type: "button" }, [t("files.rename")]);
@@ -191,7 +214,7 @@ export default {
     ]);
     previewBack.hidden = true;
 
-    const page = h("div", { class: "files" }, [
+    const page = h("div", { id: "files-drop-target", class: "files", "data-file-drop-target": true }, [
       h("div", { class: "file-sticky" }, [
         h("div", { class: "file-heading" }, [
           h("div", { class: "file-heading-main" }, [
@@ -199,13 +222,13 @@ export default {
             h("div", { class: "file-actions" }, [upload, download, rename, move, del, refresh]),
           ]),
           h("div", { class: "file-heading-right" }, [
+            transferProgress,
             countLabel,
             h("div", { class: "file-view-switcher", role: "group", "aria-label": t("files.viewSwitcher") }, [listToggle, gridToggle]),
           ]),
         ]),
         pathbar,
       ]),
-      banner,
       error,
       table,
       grid,
@@ -626,24 +649,53 @@ export default {
     listToggle.addEventListener("click", () => { viewMode = "list"; paint(); });
     gridToggle.addEventListener("click", () => { viewMode = "grid"; paint(); });
 
+    transferPause.addEventListener("click", () => {
+      const resume = transferPause.classList.contains("is-resume");
+      call("Files", resume ? "ResumeTransfer" : "PauseTransfer").catch(() => {});
+    });
+    transferCancel.addEventListener("click", () => {
+      this.inflight?.cancel?.();
+    });
+
     this.stopListening = on("hamster:transfer", (event) => {
+      if (event?.seq && event.seq < transferSeq) return;
+      if (event?.seq) transferSeq = event.seq;
       if (!event || !event.active) {
-        banner.hidden = true;
-        banner.replaceChildren();
+        transferProgress.hidden = true;
         return;
       }
-      banner.hidden = false;
-      const cancel = h("button", { class: "btn-quiet", type: "button" }, [t("files.cancelTransfer")]);
-      cancel.addEventListener("click", () => this.inflight?.cancel?.());
-      const bits = [h("span", {}, [event.message || ""]), cancel];
-      if (event.determinate) {
-        const bar = h("i");
-        bar.style.width = `${Math.round((event.progress || 0) * 100)}%`;
-        bits.splice(1, 0, h("div", { class: "meter" }, [bar]));
-      } else {
-        bits.splice(1, 0, h("div", { class: "spinner" }));
-      }
-      banner.replaceChildren(...bits);
+      const percent = Math.max(0, Math.min(100, Math.round((event.progress || 0) * 100)));
+      const show = !!(event.determinate && event.fileName);
+      transferProgress.hidden = !show;
+      if (!show) return;
+      transferProgressName.textContent = event.fileName || "";
+      transferProgressName.title = event.fileName || "";
+      transferRingLabel.textContent = `${percent}%`;
+      transferRingValue.style.strokeDashoffset = String(100 - percent);
+      transferProgress.setAttribute("aria-valuenow", String(percent));
+      const paused = !!event.paused;
+      transferPause.textContent = paused ? t("files.resumeTransfer") : t("files.pauseTransfer");
+      transferPause.classList.toggle("is-resume", paused);
+      transferPause.setAttribute("aria-pressed", String(paused));
+      const state = paused ? t("files.paused") : (event.message || t("files.transferProgress"));
+      transferProgress.setAttribute("aria-label", event.fileName ? `${event.fileName}: ${state}` : t("files.transferProgress"));
+    });
+
+    this.stopDropListening = on("hamster:files-dropped", (event) => {
+      const paths = event?.files;
+      if (!Array.isArray(paths) || paths.length === 0 || transferring) return;
+      error.textContent = "";
+      run(async () => {
+        try {
+          const task = call("Files", "UploadPaths", paths, current());
+          this.inflight = task;
+          await task;
+          invalidateFolderSizes(current());
+          await load();
+        } catch (err) {
+          if (!isCancel(err)) error.textContent = messageOf(err, t("files.uploadFailed"));
+        }
+      });
     });
 
     // Folder sizes: DSM's list API does not report them, so they are computed

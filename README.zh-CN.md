@@ -16,6 +16,8 @@
 
 [English](README.md) · 简体中文
 
+<img src="assets/screenshot-overview.png" width="880" alt="Hamster 概览">
+
 </div>
 
 ## Hamster 适合谁？

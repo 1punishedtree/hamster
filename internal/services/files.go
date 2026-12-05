@@ -32,12 +32,18 @@ type FileItem struct {
 type Transfer struct {
 	Active      bool    `json:"active"`
 	Message     string  `json:"message"`
+	FileName    string  `json:"fileName"`
 	Determinate bool    `json:"determinate"`
 	Progress    float64 `json:"progress"`
+	Paused      bool    `json:"paused"`
+	Seq         uint64  `json:"seq"`
 }
 
 // Files is the 文件 plugin.
-type Files struct{ core *Core }
+type Files struct {
+	core *Core
+	xfer xferSlot
+}
 
 func NewFiles(core *Core) *Files { return &Files{core: core} }
 
@@ -294,21 +300,43 @@ func (f *Files) Upload(ctx context.Context, dest string) error {
 	if picked == "" {
 		return nil
 	}
+	return f.UploadPaths(ctx, []string{picked}, dest)
+}
+
+// UploadPaths uploads dropped local files into the currently open folder.
+func (f *Files) UploadPaths(ctx context.Context, paths []string, dest string) error {
+	if dest == "" || dest == "/" {
+		return errors.New(i18n.T("请先进入具体目录再上传", "Open a folder before uploading"))
+	}
+	if len(paths) == 0 {
+		return nil
+	}
 	client, sid, err := f.core.API()
 	if err != nil {
 		return err
 	}
-	emit(Transfer{Active: true, Message: i18n.T("上传中…", "Uploading…"), Determinate: true})
-	env, err := client.UploadFile(ctx, sid, picked, dest, true, true, func(value float64) {
-		emit(Transfer{Active: true, Message: i18n.T("上传中…", "Uploading…"), Determinate: true, Progress: value})
-	})
-	if err != nil {
-		emit(Transfer{})
-		return explain(err, i18n.T("上传失败", "Upload failed"))
-	}
-	emit(Transfer{})
-	if !env.Success {
-		return errors.New(i18n.T("上传失败（code=", "Upload failed (code=") + itoa(env.Code()) + i18n.T("）", ")"))
+	gate := f.startGate()
+	defer func() {
+		f.emitTransfer(Transfer{})
+		f.stopGate()
+	}()
+	for index, filePath := range paths {
+		info, err := os.Stat(filePath)
+		if err != nil || !info.Mode().IsRegular() {
+			return errors.New(i18n.T("上传失败：只能上传文件", "Upload failed: only files can be uploaded"))
+		}
+		fileName := filepath.Base(filePath)
+		f.emitTransfer(Transfer{Active: true, Message: i18n.T("上传中…", "Uploading…"), FileName: fileName, Determinate: true})
+		env, err := client.UploadFile(ctx, sid, filePath, dest, true, true, func(value float64) {
+			progress := (float64(index) + value) / float64(len(paths))
+			f.emitTransfer(Transfer{Active: true, Message: i18n.T("上传中…", "Uploading…"), FileName: fileName, Determinate: true, Progress: progress})
+		}, gate)
+		if err != nil {
+			return explain(err, i18n.T("上传失败", "Upload failed"))
+		}
+		if !env.Success {
+			return errors.New(i18n.T("上传失败（code=", "Upload failed (code=") + itoa(env.Code()) + i18n.T("）", ")"))
+		}
 	}
 	return nil
 }
@@ -333,6 +361,11 @@ func (f *Files) Download(ctx context.Context, paths []string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", errors.New(i18n.T("下载失败", "Download failed"))
 	}
+	gate := f.startGate()
+	defer func() {
+		f.emitTransfer(Transfer{})
+		f.stopGate()
+	}()
 
 	total := len(paths)
 	one := func(i int, p string) (string, error) {
@@ -344,11 +377,12 @@ func (f *Files) Download(ctx context.Context, paths []string) (string, error) {
 		if total > 1 {
 			message = fmt.Sprintf(i18n.T("下载中 %d/%d…", "Downloading %d/%d…"), i+1, total)
 		}
+		fileName := filepath.Base(strings.TrimRight(p, "/"))
 		report := func(value float64) {
-			emit(Transfer{Active: true, Message: message, Determinate: true, Progress: (float64(i) + value) / float64(total)})
+			f.emitTransfer(Transfer{Active: true, Message: message, FileName: fileName, Determinate: true, Progress: (float64(i) + value) / float64(total)})
 		}
 		report(0)
-		tempPath, filename, err := client.Download(ctx, rawURL, report)
+		tempPath, filename, err := client.Download(ctx, rawURL, report, gate)
 		if err != nil {
 			return "", explain(err, i18n.T("下载失败", "Download failed"))
 		}
@@ -375,12 +409,10 @@ func (f *Files) Download(ctx context.Context, paths []string) (string, error) {
 	for i, p := range paths {
 		saved, err := one(i, p)
 		if err != nil {
-			emit(Transfer{})
 			return "", err
 		}
 		last = saved
 	}
-	emit(Transfer{})
 	return last, nil
 }
 
