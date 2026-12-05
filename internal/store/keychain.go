@@ -7,6 +7,9 @@ import (
 	"github.com/15b883/hamster/internal/dsm"
 )
 
+// ErrSecretNotFound is returned when no matching secret exists.
+var ErrSecretNotFound = errors.New("secret not found in keychain")
+
 const (
 	keychainService = "Hamster"
 	keychainAccount = "DSMSession"

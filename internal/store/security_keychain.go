@@ -1,3 +1,5 @@
+//go:build darwin
+
 package store
 
 import (
@@ -6,10 +8,6 @@ import (
 	"os/exec"
 	"strings"
 )
-
-// ErrSecretNotFound is returned by secGet when no matching keychain item
-// exists. It plays the role keyring.ErrNotFound used to play.
-var ErrSecretNotFound = errors.New("secret not found in keychain")
 
 // errSecItemNotFound is the exit status the security(1) CLI uses for
 // errSecItemNotFound (-25300).

@@ -25,7 +25,7 @@ English · [简体中文](README.zh-CN.md)
 If you want to manage your Synology NAS from a desktop window instead of spinning up a separate frontend dev server, Hamster gives you a lightweight DSM client:
 
 - **One desktop window**: Wails v3 wraps a native web frontend into a macOS desktop app.
-- **Local-only credentials**: the login session id is stored in the macOS login keychain; you can optionally keep your DSM username and password there too.
+- **Local-only credentials**: the login session id stays on this machine (macOS login keychain, or a private file on Windows); you can optionally keep your DSM username and password there too.
 - **One set of admin tools**: overview, files, users, groups, shared permissions, and Docker all live in the sidebar.
 - **Local-first**: connection settings are saved on your machine, and the release build embeds the frontend assets straight into the Go binary.
 
@@ -41,7 +41,7 @@ If you want to manage your Synology NAS from a desktop window instead of spinnin
 - Docker: container and image listing, start, stop, and remove
 - Self-signed certificate trust toggle
 - Remember the connection address
-- Optionally remember login credentials (macOS keychain only)
+- Optionally remember login credentials (macOS keychain, or a private file on Windows)
 
 ## Getting Started
 
@@ -72,6 +72,22 @@ make test
 make build
 make run
 ```
+
+### Packages
+
+`make package` builds three unsigned installers into `dist/`:
+
+- `Hamster-<version>-macos-arm64.dmg` for Apple silicon
+- `Hamster-<version>-macos-amd64.dmg` for Intel Macs
+- `Hamster-<version>-windows-amd64-setup.exe` (needs `makensis`; on macOS, `brew install makensis`)
+
+These builds are not signed with an Apple Developer ID and are not notarized. A downloaded Mac app can still be installed: drag it to Applications, then right-click it and choose Open. If macOS says the app is damaged, clear the quarantine flag and open it again:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Hamster.app
+```
+
+Windows SmartScreen shows a similar warning for the unsigned setup program. Choose "More info", then "Run anyway". Windows 10 and 11 also need the WebView2 runtime, which is already present on current Windows 11.
 
 ## Project Structure
 
@@ -108,8 +124,8 @@ Login uses `SYNO.API.Auth`. The username and password are only ever sent via a P
 
 ## Data Storage and Privacy
 
-- Checking "Remember username and password" at login stores credentials only in the local macOS login keychain, never in a JSON file; unchecking it clears them on the next successful login, or you can clear them immediately from "Account".
-- The login session id is stored separately in the keychain under service `Hamster`, account `DSMSession`. Logging out clears the session id but keeps any credentials you chose to remember.
+- Checking "Remember username and password" at login stores credentials only on this machine: the macOS login keychain, or `secrets.json` (mode 0600) under the user config directory on Windows. Unchecking it clears them on the next successful login, or you can clear them immediately from "Account".
+- The login session id is stored separately under service `Hamster`, account `DSMSession`. Logging out clears the session id but keeps any credentials you chose to remember.
 - Your username and password are still sent to DSM to complete login verification. "DSM" here is your own Synology NAS — the Host/Port you configured — not any third-party server; Hamster never sends your credentials anywhere else. Traffic over plain HTTP is not encrypted — enable HTTPS, and especially avoid logging in over untrusted networks.
 - Connection settings are written to `~/Library/Application Support/Hamster/connection.json`, only when "Remember connection address" is enabled.
 - Enabling "Trust self-signed certificates" means that connection will accept HTTPS certificates the system cannot verify — use it only for NAS devices you trust.
