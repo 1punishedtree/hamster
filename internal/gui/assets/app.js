@@ -1,5 +1,6 @@
 import { Call, Events } from "/wails/runtime.js";
 import { getLang, onLangChange, t } from "./prefs.js";
+import { clearTransfers, installTransferDock } from "./transfer-dock.js";
 
 const PKG = "github.com/15b883/hamster/internal/services";
 
@@ -162,6 +163,7 @@ export async function setState(next) {
   const shell = document.querySelector("#shell");
   boot.hidden = true;
   if (!state.loggedIn) {
+    clearTransfers();
     shell.hidden = true;
     login.hidden = false;
     await mount("login", login);
@@ -283,6 +285,7 @@ accountMenu?.addEventListener("click", async (event) => {
 });
 
 paintIcons();
+installTransferDock({ call, on, isCancel, messageOf });
 // Pages build their text once, so a language switch re-mounts the current one.
 onLangChange((lang) => {
   renderAccount();

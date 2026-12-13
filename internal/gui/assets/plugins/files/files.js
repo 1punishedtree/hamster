@@ -1,5 +1,6 @@
 import { call, formatBytes, h, isCancel, messageOf, on } from "../../app.js";
 import { t } from "../../prefs.js";
+import { onTransferChange, trackTransfer, transferBusy } from "../../transfer-dock.js";
 import { createBookReader, isReadableBook } from "./reader.js";
 
 function formatModified(value) {
@@ -77,9 +78,14 @@ function invalidateFolderSizes(path) {
 
 export default {
   unmount() {
+    this.generation = (this.generation || 0) + 1;
     document.querySelector("#shell")?.removeAttribute("data-file-drop-target");
     this.stopListening?.();
     this.stopDropListening?.();
+    this.stopTransferWatch?.();
+    this.stopTransferWatch = null;
+    // Upload and download are owned by the window shelf and keep running.
+    // Page work (rename, delete, move, new folder) does not.
     this.inflight?.cancel?.();
     this.previewTask?.cancel?.();
     this.bookReader?.close();
@@ -104,6 +110,7 @@ export default {
     const selected = new Set();
     let items = [];
     let transferring = false;
+    let loadGeneration = 0;
     let viewMode = "list";
     let sortBy = "modifiedAt";
     let sortDirection = -1;
@@ -118,34 +125,18 @@ export default {
     pathbar.append(back, pathLabel);
     pathbar.hidden = true;
 
+    const generation = this.generation || 0;
+    const stillHere = () => (this.generation || 0) === generation;
+    let ownsTransfer = 0;
+
     const heading = h("h1", { class: "file-title" }, [t("files.all")]);
     const countLabel = h("span", { class: "file-count" }, [t("files.count", { n: 0 })]);
-    const transferProgressName = h("span", { class: "file-transfer-progress-name" });
-    const transferRing = h("span", { class: "file-transfer-ring" });
-    transferRing.innerHTML = '<svg viewBox="0 0 36 36" aria-hidden="true"><circle class="file-transfer-ring-track" cx="18" cy="18" r="15.5" pathLength="100"></circle><circle class="file-transfer-ring-value" cx="18" cy="18" r="15.5" pathLength="100"></circle></svg>';
-    const transferRingValue = transferRing.querySelector(".file-transfer-ring-value");
-    const transferRingLabel = h("span", { class: "file-transfer-ring-label" }, ["0%"]);
-    transferRing.append(transferRingLabel);
-    const transferPause = h("button", { class: "file-transfer-control", type: "button" }, [t("files.pauseTransfer")]);
-    const transferCancel = h("button", {
-      class: "file-transfer-control file-transfer-cancel",
-      type: "button",
-      "aria-label": t("files.cancelTransfer"),
-    }, [t("common.cancel")]);
-    const transferProgress = h("div", {
-      class: "file-transfer-progress",
-      role: "progressbar",
-      "aria-label": t("files.transferProgress"),
-      "aria-valuemin": 0,
-      "aria-valuemax": 100,
-      "aria-valuenow": 0,
-    }, [transferProgressName, transferRing, transferPause, transferCancel]);
-    transferProgress.hidden = true;
-    let transferSeq = 0;
     const listToggle = h("button", { class: "file-view-toggle active", type: "button", "aria-label": t("files.listView"), "aria-pressed": "true" }, ["☷"]);
     const gridToggle = h("button", { class: "file-view-toggle", type: "button", "aria-label": t("files.gridView"), "aria-pressed": "false" }, ["▦"]);
 
+    const newFolder = h("button", { class: "file-action", type: "button" }, [t("files.newFolder")]);
     const upload = h("button", { class: "file-action", type: "button" }, [t("files.upload")]);
+    const uploadFolder = h("button", { class: "file-action", type: "button" }, [t("files.uploadFolder")]);
     const download = h("button", { class: "file-action", type: "button" }, [t("files.download")]);
     const rename = h("button", { class: "file-action", type: "button" }, [t("files.rename")]);
     const move = h("button", { class: "file-action", type: "button" }, [t("files.move")]);
@@ -217,14 +208,19 @@ export default {
     const page = h("div", { id: "files-drop-target", class: "files", "data-file-drop-target": true }, [
       h("div", { class: "file-sticky" }, [
         h("div", { class: "file-heading" }, [
-          h("div", { class: "file-heading-main" }, [
-            heading,
-            h("div", { class: "file-actions" }, [upload, download, rename, move, del, refresh]),
-          ]),
+          h("div", { class: "file-heading-main" }, [heading]),
           h("div", { class: "file-heading-right" }, [
-            transferProgress,
             countLabel,
             h("div", { class: "file-view-switcher", role: "group", "aria-label": t("files.viewSwitcher") }, [listToggle, gridToggle]),
+          ]),
+        ]),
+        h("div", { class: "file-toolbar" }, [
+          h("div", { class: "file-actions" }, [
+            newFolder, upload, uploadFolder,
+            h("span", { class: "file-action-sep", "aria-hidden": "true" }),
+            download, rename, move, del,
+            h("span", { class: "file-action-sep", "aria-hidden": "true" }),
+            refresh,
           ]),
         ]),
         pathbar,
@@ -601,15 +597,18 @@ export default {
 
     function paint() {
       const folder = current();
+      const locked = transferring || transferBusy();
       heading.textContent = folder === "/" ? t("files.all") : folder.split("/").filter(Boolean).pop() || folder;
       pathLabel.textContent = folder;
       pathbar.hidden = stack.length <= 1;
       back.disabled = stack.length <= 1 || transferring;
-      upload.disabled = transferring;
-      download.disabled = transferring || selected.size === 0;
-      rename.disabled = transferring || selected.size !== 1;
-      move.disabled = transferring || selected.size === 0;
-      del.disabled = transferring || selected.size === 0;
+      newFolder.disabled = locked;
+      upload.disabled = locked;
+      uploadFolder.disabled = locked;
+      download.disabled = locked || selected.size === 0;
+      rename.disabled = locked || selected.size !== 1;
+      move.disabled = locked || selected.size === 0;
+      del.disabled = locked || selected.size === 0;
       refresh.disabled = transferring;
       countLabel.textContent = selected.size
         ? t("files.selectedCount", { selected: selected.size, total: items.length })
@@ -649,53 +648,21 @@ export default {
     listToggle.addEventListener("click", () => { viewMode = "list"; paint(); });
     gridToggle.addEventListener("click", () => { viewMode = "grid"; paint(); });
 
-    transferPause.addEventListener("click", () => {
-      const resume = transferPause.classList.contains("is-resume");
-      call("Files", resume ? "ResumeTransfer" : "PauseTransfer").catch(() => {});
-    });
-    transferCancel.addEventListener("click", () => {
-      this.inflight?.cancel?.();
-    });
-
-    this.stopListening = on("hamster:transfer", (event) => {
-      if (event?.seq && event.seq < transferSeq) return;
-      if (event?.seq) transferSeq = event.seq;
-      if (!event || !event.active) {
-        transferProgress.hidden = true;
-        return;
-      }
-      const percent = Math.max(0, Math.min(100, Math.round((event.progress || 0) * 100)));
-      const show = !!(event.determinate && event.fileName);
-      transferProgress.hidden = !show;
-      if (!show) return;
-      transferProgressName.textContent = event.fileName || "";
-      transferProgressName.title = event.fileName || "";
-      transferRingLabel.textContent = `${percent}%`;
-      transferRingValue.style.strokeDashoffset = String(100 - percent);
-      transferProgress.setAttribute("aria-valuenow", String(percent));
-      const paused = !!event.paused;
-      transferPause.textContent = paused ? t("files.resumeTransfer") : t("files.pauseTransfer");
-      transferPause.classList.toggle("is-resume", paused);
-      transferPause.setAttribute("aria-pressed", String(paused));
-      const state = paused ? t("files.paused") : (event.message || t("files.transferProgress"));
-      transferProgress.setAttribute("aria-label", event.fileName ? `${event.fileName}: ${state}` : t("files.transferProgress"));
+    this.stopTransferWatch = onTransferChange(() => {
+      if (!stillHere()) return;
+      if (ownsTransfer) paint();
+      else if (!transferBusy() && !transferring) load();
+      else paint();
     });
 
     this.stopDropListening = on("hamster:files-dropped", (event) => {
       const paths = event?.files;
-      if (!Array.isArray(paths) || paths.length === 0 || transferring) return;
-      error.textContent = "";
-      run(async () => {
-        try {
-          const task = call("Files", "UploadPaths", paths, current());
-          this.inflight = task;
-          await task;
-          invalidateFolderSizes(current());
-          await load();
-        } catch (err) {
-          if (!isCancel(err)) error.textContent = messageOf(err, t("files.uploadFailed"));
-        }
-      });
+      if (!Array.isArray(paths) || paths.length === 0) return;
+      if (transferring || transferBusy()) {
+        error.textContent = t("files.transferBusy");
+        return;
+      }
+      startTransfer(() => call("Files", "UploadPaths", paths, current()), { failKey: "files.uploadFailed" });
     });
 
     // Folder sizes: DSM's list API does not report them, so they are computed
@@ -770,6 +737,9 @@ export default {
     }
 
     async function load(force = false) {
+      if (!stillHere()) return;
+      const token = ++loadGeneration;
+      const currentLoad = () => stillHere() && token === loadGeneration;
       cancelFolderSizes();
       overlay.hidden = false;
       refresh.disabled = true;
@@ -779,11 +749,14 @@ export default {
       selected.clear();
       paint();
       try {
-        items = await call("Files", "List", current()) || [];
+        const next = await call("Files", "List", current()) || [];
+        if (!currentLoad()) return;
+        items = next;
         startFolderSizes(force);
       } catch (err) {
-        if (!isCancel(err)) error.textContent = messageOf(err, t("common.loadFailed"));
+        if (currentLoad() && !isCancel(err)) error.textContent = messageOf(err, t("common.loadFailed"));
       } finally {
+        if (!currentLoad()) return;
         overlay.hidden = true;
         refresh.textContent = t("files.refresh");
         transferring = false;
@@ -809,33 +782,84 @@ export default {
       }
     });
     refresh.addEventListener("click", () => load(true));
-    upload.addEventListener("click", () => run(async () => {
+    // Upload and download are not cancelled when this page unmounts. The shelf
+    // holds the task, and this page only refreshes if it is still on screen.
+    async function startTransfer(start, { failKey, onSuccess } = {}) {
+      if (transferring || transferBusy()) return;
+      const owner = ++ownsTransfer;
       error.textContent = "";
+      const dest = current();
+      const mine = () => stillHere() && ownsTransfer === owner;
       try {
-        const task = call("Files", "Upload", current());
-        this.inflight = task;
-        await task;
-        invalidateFolderSizes(current());
+        const saved = await trackTransfer(start());
+        if (!mine()) return;
+        invalidateFolderSizes(dest);
+        onSuccess?.(saved);
         await load();
       } catch (err) {
-        if (!isCancel(err)) error.textContent = messageOf(err, t("files.uploadFailed"));
+        if (!mine()) return;
+        const message = isCancel(err) ? "" : messageOf(err, t(failKey));
+        invalidateFolderSizes(dest);
+        await load();
+        if (mine() && message) error.textContent = message;
+      } finally {
+        if (ownsTransfer === owner) ownsTransfer = 0;
       }
-    }));
-    download.addEventListener("click", () => run(async () => {
+    }
+    upload.addEventListener("click", () => startTransfer(() => call("Files", "Upload", current()), { failKey: "files.uploadFailed" }));
+    uploadFolder.addEventListener("click", () => startTransfer(() => call("Files", "UploadFolder", current()), { failKey: "files.uploadFailed" }));
+    newFolder.addEventListener("click", () => {
       error.textContent = "";
-      savedNote.textContent = "";
-      try {
-        const task = call("Files", "Download", [...selected]);
-        this.inflight = task;
-        const saved = await task;
-        if (saved) {
-          savedNote.textContent = t("files.savedTo", { path: saved });
-          setTimeout(() => { savedNote.textContent = ""; }, 800);
-        }
-      } catch (err) {
-        if (!isCancel(err)) error.textContent = messageOf(err, t("files.downloadFailed"));
+      if (current() === "/" || transferring || transferBusy()) {
+        if (current() === "/") error.textContent = t("files.openFolderFirst");
+        return;
       }
-    }));
+      const input = h("input", { type: "text", value: t("files.newFolder"), placeholder: t("files.folderName") });
+      const cancel = h("button", { class: "btn-quiet", type: "button" }, [t("common.cancel")]);
+      const ok = h("button", { class: "btn primary", type: "submit" }, [t("files.ok")]);
+      const sheet = h("div", { class: "sheet-back" }, [
+        h("form", { class: "sheet" }, [
+          h("h2", {}, [t("files.newFolder")]),
+          h("label", { class: "field" }, [h("span", {}, [t("files.folderName")]), input]),
+          h("div", { class: "actions" }, [cancel, ok]),
+        ]),
+      ]);
+      const close = () => sheet.remove();
+      cancel.addEventListener("click", close);
+      sheet.querySelector("form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const name = input.value.trim();
+        if (!name || transferring) return;
+        ok.disabled = true;
+        close();
+        await run(async () => {
+          try {
+            const task = call("Files", "CreateFolder", current(), name);
+            this.inflight = task;
+            await task;
+            invalidateFolderSizes(current());
+            await load();
+          } catch (err) {
+            if (!isCancel(err)) error.textContent = messageOf(err, t("files.createFolderFailed"));
+          }
+        });
+      });
+      root.append(sheet);
+      input.focus();
+      input.select();
+    });
+    download.addEventListener("click", () => {
+      savedNote.textContent = "";
+      const paths = [...selected];
+      startTransfer(() => call("Files", "Download", paths), {
+        failKey: "files.downloadFailed",
+        onSuccess(saved) {
+          if (!saved || !stillHere()) return;
+          savedNote.textContent = t("files.savedTo", { path: saved });
+          setTimeout(() => { if (stillHere()) savedNote.textContent = ""; }, 4000);
+        },
+      });
+    });
     rename.addEventListener("click", () => {
       const path = [...selected][0];
       const item = items.find((entry) => entry.path === path);

@@ -28,9 +28,12 @@ type FileItem struct {
 	StoragePool string `json:"storagePool"`
 }
 
-// Transfer is the banner payload emitted on "hamster:transfer".
+// Transfer is the payload emitted on "hamster:transfer".
+// Kind is "upload" or "download" for a file transfer. Other work (rename,
+// delete, move, new folder) leaves it empty so the shelf can ignore it.
 type Transfer struct {
 	Active      bool    `json:"active"`
+	Kind        string  `json:"kind,omitempty"`
 	Message     string  `json:"message"`
 	FileName    string  `json:"fileName"`
 	Determinate bool    `json:"determinate"`
@@ -287,28 +290,54 @@ func (f *Files) Thumbnail(ctx context.Context, path string) (string, error) {
 	return "data:" + imageMIME + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
-// Upload asks for one local file and sends it into dest. "/" is rejected.
+// Upload asks for local files and sends them into dest. "/" is rejected.
 // Cancelling the dialog returns no error.
 func (f *Files) Upload(ctx context.Context, dest string) error {
+	return f.uploadPicked(ctx, dest, "files")
+}
+
+// UploadFolder asks for local folders and uploads each one into dest, keeping
+// its name and everything inside it. Cancelling the dialog returns no error.
+func (f *Files) UploadFolder(ctx context.Context, dest string) error {
+	return f.uploadPicked(ctx, dest, "folders")
+}
+
+func (f *Files) uploadPicked(ctx context.Context, dest, kind string) error {
 	if dest == "" || dest == "/" {
 		return errors.New(i18n.T("请先进入具体目录再上传", "Open a folder before uploading"))
 	}
-	picked, err := pickUpload()
+	picked, err := pickUploadKind(kind)
 	if err != nil {
+		if kind == "folders" {
+			return errors.New(i18n.T("选择文件夹失败", "Could not choose a folder"))
+		}
 		return errors.New(i18n.T("选择文件失败", "Could not choose files"))
 	}
-	if picked == "" {
+	if len(picked) == 0 {
 		return nil
 	}
-	return f.UploadPaths(ctx, []string{picked}, dest)
+	return f.UploadPaths(ctx, picked, dest)
 }
 
-// UploadPaths uploads dropped local files into the currently open folder.
+// UploadPaths uploads dropped local files and folders into the currently open
+// folder. A folder is recreated under dest with the same relative layout.
+// Empty directories are created explicitly, because the upload API only sends files.
 func (f *Files) UploadPaths(ctx context.Context, paths []string, dest string) error {
 	if dest == "" || dest == "/" {
 		return errors.New(i18n.T("请先进入具体目录再上传", "Open a folder before uploading"))
 	}
 	if len(paths) == 0 {
+		return nil
+	}
+	plan, err := planUploads(paths, dest)
+	if err != nil {
+		if errors.Is(err, errNotFileOrFolder) {
+			return errors.New(i18n.T("上传失败：只能上传文件或文件夹", "Upload failed: only files or folders can be uploaded"))
+		}
+		return errors.New(i18n.T("上传失败", "Upload failed"))
+	}
+	total := len(plan.files) + len(plan.dirs)
+	if total == 0 {
 		return nil
 	}
 	client, sid, err := f.core.API()
@@ -320,16 +349,41 @@ func (f *Files) UploadPaths(ctx context.Context, paths []string, dest string) er
 		f.emitTransfer(Transfer{})
 		f.stopGate()
 	}()
-	for index, filePath := range paths {
-		info, err := os.Stat(filePath)
-		if err != nil || !info.Mode().IsRegular() {
-			return errors.New(i18n.T("上传失败：只能上传文件", "Upload failed: only files can be uploaded"))
+	done := 0
+	report := func(name string, within float64) {
+		if within < 0 {
+			within = 0
+		} else if within > 1 {
+			within = 1
 		}
-		fileName := filepath.Base(filePath)
-		f.emitTransfer(Transfer{Active: true, Message: i18n.T("上传中…", "Uploading…"), FileName: fileName, Determinate: true})
-		env, err := client.UploadFile(ctx, sid, filePath, dest, true, true, func(value float64) {
-			progress := (float64(index) + value) / float64(len(paths))
-			f.emitTransfer(Transfer{Active: true, Message: i18n.T("上传中…", "Uploading…"), FileName: fileName, Determinate: true, Progress: progress})
+		f.emitTransfer(Transfer{
+			Active:      true,
+			Kind:        "upload",
+			Message:     i18n.T("上传中…", "Uploading…"),
+			FileName:    name,
+			Determinate: true,
+			Progress:    (float64(done) + within) / float64(total),
+		})
+	}
+	for _, dir := range plan.dirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		report(dir.display, 0)
+		err := client.CreateFolder(ctx, sid, dir.parent, dir.name, true)
+		if err != nil && !alreadyExists(err) {
+			return explain(err, i18n.T("上传失败", "Upload failed"))
+		}
+		report(dir.display, 1)
+		done++
+	}
+	for _, file := range plan.files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		report(file.display, 0)
+		env, err := client.UploadFile(ctx, sid, file.local, file.dest, true, true, func(value float64) {
+			report(file.display, value)
 		}, gate)
 		if err != nil {
 			return explain(err, i18n.T("上传失败", "Upload failed"))
@@ -337,6 +391,31 @@ func (f *Files) UploadPaths(ctx context.Context, paths []string, dest string) er
 		if !env.Success {
 			return errors.New(i18n.T("上传失败（code=", "Upload failed (code=") + itoa(env.Code()) + i18n.T("）", ")"))
 		}
+		done++
+	}
+	return nil
+}
+
+// CreateFolder makes one folder inside parent. "/" is rejected: that view is
+// the share list, and a share is not created here.
+func (f *Files) CreateFolder(ctx context.Context, parent, name string) error {
+	parent = path.Clean(strings.TrimSpace(parent))
+	name = strings.TrimSpace(name)
+	if parent == "/" || parent == "." || !strings.HasPrefix(parent, "/") || strings.ContainsRune(parent, 0) {
+		return errors.New(i18n.T("请先进入具体目录再新建文件夹", "Open a folder before creating one"))
+	}
+	if !validFolderName(name) {
+		return errors.New(i18n.T("文件夹名称无效", "Invalid folder name"))
+	}
+	client, sid, err := f.core.API()
+	if err != nil {
+		return err
+	}
+	emit(Transfer{Active: true, Message: i18n.T("新建文件夹中…", "Creating folder…")})
+	err = client.CreateFolder(ctx, sid, parent, name, false)
+	emit(Transfer{})
+	if err != nil {
+		return explain(err, i18n.T("新建文件夹失败", "Could not create the folder"))
 	}
 	return nil
 }
@@ -379,7 +458,7 @@ func (f *Files) Download(ctx context.Context, paths []string) (string, error) {
 		}
 		fileName := filepath.Base(strings.TrimRight(p, "/"))
 		report := func(value float64) {
-			f.emitTransfer(Transfer{Active: true, Message: message, FileName: fileName, Determinate: true, Progress: (float64(i) + value) / float64(total)})
+			f.emitTransfer(Transfer{Active: true, Kind: "download", Message: message, FileName: fileName, Determinate: true, Progress: (float64(i) + value) / float64(total)})
 		}
 		report(0)
 		tempPath, filename, err := client.Download(ctx, rawURL, report, gate)
@@ -503,16 +582,36 @@ func (f *Files) Move(ctx context.Context, paths []string, destFolder string) err
 	return nil
 }
 
-func pickUpload() (string, error) {
+// pickUploadKind opens a file dialog or a folder dialog. "folders" selects
+// directories only, so opening one chooses it instead of stepping inside.
+// Anything else selects files. Several items can be chosen at once.
+// Cancelling returns no paths and no error.
+func pickUploadKind(kind string) ([]string, error) {
 	app := application.Get()
 	if app == nil || app.Dialog == nil {
-		return "", errors.New("dialog unavailable")
+		return nil, errors.New("dialog unavailable")
 	}
-	return app.Dialog.OpenFile().
-		SetTitle(i18n.T("选择文件", "Choose files")).
-		CanChooseFiles(true).
-		CanChooseDirectories(false).
-		PromptForSingleSelection()
+	files, dirs := true, false
+	title := i18n.T("选择文件", "Choose files")
+	if kind == "folders" {
+		files, dirs = false, true
+		title = i18n.T("选择文件夹", "Choose a folder")
+	}
+	paths, err := app.Dialog.OpenFile().
+		SetTitle(title).
+		CanChooseFiles(files).
+		CanChooseDirectories(dirs).
+		PromptForMultipleSelection()
+	if err != nil {
+		return nil, err
+	}
+	picked := make([]string, 0, len(paths))
+	for _, item := range paths {
+		if strings.TrimSpace(item) != "" {
+			picked = append(picked, item)
+		}
+	}
+	return picked, nil
 }
 
 func emit(event Transfer) {

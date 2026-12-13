@@ -178,3 +178,24 @@ func (c *Client) UploadFile(ctx context.Context, sid, filePath, destFolder strin
 	}
 	return env, nil
 }
+
+// CreateFolder makes one folder named name inside parent.
+// forceParent creates missing parent folders instead of failing when they are absent.
+// An existing folder is not success: DSM returns code 414 and Fail reports it.
+func (c *Client) CreateFolder(ctx context.Context, sid, parent, name string, forceParent bool) error {
+	env, err := c.Call(ctx, Request{
+		SID:     sid,
+		API:     "SYNO.FileStation.CreateFolder",
+		Version: 2,
+		Method:  "create",
+		Params: map[string]string{
+			"folder_path":  mustJSONArray([]string{parent}),
+			"name":         mustJSONArray([]string{name}),
+			"force_parent": strconv.FormatBool(forceParent),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return env.Fail(i18n.T("新建文件夹失败", "Could not create the folder"))
+}
