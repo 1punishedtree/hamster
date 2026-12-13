@@ -1,6 +1,7 @@
 package dsm
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -290,48 +291,55 @@ func totalFromContentRange(header string) (int64, bool) {
 	return n, true
 }
 
-// Upload builds a multipart body on disk and POSTs it. Fields are sorted by key.
-// The file part is always named "file" and comes last.
+// Upload streams a multipart body straight from the file. Copying it into a
+// temp file first would need a second copy of a multi-gigabyte upload on
+// disk, and that copy failed before any byte reached the NAS.
+// Fields are sorted by key. The file part is named "file" and comes last.
+// Content-Length is the exact body size; DSM rejects a mismatch (code 1800).
+// The client timeout is cleared: a 60s limit cannot carry a large file, and
+// a pause blocks inside the body. Cancelling ctx still stops the request.
 func (c *Client) Upload(ctx context.Context, rawURL, filePath string, fields map[string]string, progress func(float64), pacer Pacer) ([]byte, error) {
-	fileName := filepath.Base(filePath)
-	bodyPath, err := writeMultipart(ctx, filePath, fileName, fields, pacer)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	boundary, preamble, epilogue, err := multipartFraming(filepath.Base(filePath), fields)
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(bodyPath)
-
-	body, err := os.Open(bodyPath)
+	file, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
 	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if info.Size() < 0 {
+		file.Close()
+		return nil, errors.New("upload is too large")
+	}
+	body := &uploadBody{pre: preamble, file: file, post: epilogue}
 	defer body.Close()
-	info, err := body.Stat()
-	if err != nil {
-		return nil, err
-	}
+	total := int64(len(preamble)) + info.Size() + int64(len(epilogue))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, &progressReader{
 		ctx:      ctx,
 		r:        body,
-		total:    info.Size(),
+		total:    total,
 		progress: progress,
 		pacer:    pacer,
 	})
 	if err != nil {
 		return nil, err
 	}
-	req.ContentLength = info.Size()
-	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundaryFrom(bodyPath))
+	req.ContentLength = total
+	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
 
-	// A pause blocks inside the request body. The client's overall timeout would
-	// count that idle time and abort a long pause, so a paced upload has none.
-	// Cancelling ctx still stops it.
 	client := c.transfer()
-	if pacer != nil {
-		paced := *client
-		paced.Timeout = 0
-		client = &paced
-	}
+	unlimited := *client
+	unlimited.Timeout = 0
+	client = &unlimited
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -359,84 +367,85 @@ func (c *Client) transfer() *http.Client {
 	}
 }
 
-// boundary is stored next to the temp file as a sidecar name: the file is
-// "{temp}/{boundary}.body" so the request can repeat the same boundary.
-func writeMultipart(ctx context.Context, filePath, fileName string, fields map[string]string, pacer Pacer) (string, error) {
-	boundary := "Boundary-" + newID()
-	bodyPath := filepath.Join(os.TempDir(), boundary+".body")
-	out, err := os.Create(bodyPath)
-	if err != nil {
-		return "", err
-	}
-	failed := true
-	defer func() {
-		out.Close()
-		if failed {
-			os.Remove(bodyPath)
-		}
-	}()
+// uploadBody is the multipart request body. pre and post are the framing;
+// the file bytes are read from disk only as the request sends them.
+type uploadBody struct {
+	pre     []byte
+	preOff  int
+	file    *os.File
+	fileEOF bool
+	post    []byte
+	postOff int
+}
 
+func (b *uploadBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.preOff < len(b.pre) {
+		n := copy(p, b.pre[b.preOff:])
+		b.preOff += n
+		return n, nil
+	}
+	if !b.fileEOF {
+		n, err := b.file.Read(p)
+		if n > 0 {
+			// EOF alongside bytes must not end the body: the closing boundary
+			// still has to be written.
+			if err == io.EOF {
+				b.fileEOF = true
+				return n, nil
+			}
+			return n, err
+		}
+		if err == io.EOF {
+			b.fileEOF = true
+		} else if err != nil {
+			return 0, err
+		} else {
+			return 0, nil
+		}
+	}
+	if b.postOff < len(b.post) {
+		n := copy(p, b.post[b.postOff:])
+		b.postOff += n
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func (b *uploadBody) Close() error {
+	if b.file == nil {
+		return nil
+	}
+	err := b.file.Close()
+	b.file = nil
+	return err
+}
+
+// multipartFraming builds the bytes around the file. Those bytes are also what
+// Content-Length counts, so the length cannot drift from the body.
+func multipartFraming(fileName string, fields map[string]string) (boundary string, preamble, epilogue []byte, err error) {
+	boundary = "Boundary-" + newID()
+	var buf bytes.Buffer
 	keys := make([]string, 0, len(fields))
 	for key := range fields {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if err := waitPace(ctx, pacer); err != nil {
-			return "", err
-		}
-		if err := writeField(out, boundary, key, fields[key]); err != nil {
-			return "", err
+		if err = writeField(&buf, boundary, key, fields[key]); err != nil {
+			return "", nil, nil, err
 		}
 	}
-	if err := writeFilePart(ctx, out, boundary, filePath, fileName, pacer); err != nil {
-		return "", err
+	if _, err = fmt.Fprintf(&buf, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n", boundary, escapeDisp(fileName)); err != nil {
+		return "", nil, nil, err
 	}
-	if _, err := fmt.Fprintf(out, "--%s--\r\n", boundary); err != nil {
-		return "", err
-	}
-	failed = false
-	return bodyPath, nil
-}
-
-func boundaryFrom(bodyPath string) string {
-	base := filepath.Base(bodyPath)
-	return strings.TrimSuffix(base, ".body")
+	return boundary, buf.Bytes(), []byte(fmt.Sprintf("\r\n--%s--\r\n", boundary)), nil
 }
 
 func writeField(w io.Writer, boundary, key, value string) error {
 	_, err := fmt.Fprintf(w, "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n", boundary, escapeDisp(key), value)
-	return err
-}
-
-func writeFilePart(ctx context.Context, w io.Writer, boundary, filePath, fileName string, pacer Pacer) error {
-	if _, err := fmt.Fprintf(w, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n", boundary, escapeDisp(fileName)); err != nil {
-		return err
-	}
-	in, err := os.Open(filePath)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	buf := make([]byte, copyChunk)
-	for {
-		if err := waitPace(ctx, pacer); err != nil {
-			return err
-		}
-		n, readErr := in.Read(buf)
-		if n > 0 {
-			if _, err := w.Write(buf[:n]); err != nil {
-				return err
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return readErr
-		}
-	}
-	_, err = io.WriteString(w, "\r\n")
 	return err
 }
 

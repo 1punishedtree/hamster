@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/15b883/hamster/internal/dsm"
@@ -386,7 +388,7 @@ func (f *Files) UploadPaths(ctx context.Context, paths []string, dest string) er
 			report(file.display, value)
 		}, gate)
 		if err != nil {
-			return explain(err, i18n.T("上传失败", "Upload failed"))
+			return explainUpload(err)
 		}
 		if !env.Success {
 			return errors.New(i18n.T("上传失败（code=", "Upload failed (code=") + itoa(env.Code()) + i18n.T("）", ")"))
@@ -394,6 +396,45 @@ func (f *Files) UploadPaths(ctx context.Context, paths []string, dest string) er
 		done++
 	}
 	return nil
+}
+
+// explainUpload keeps a cause the shelf can show. The raw error is not used:
+// an HTTP failure includes the request URL, and that URL carries the session id.
+func explainUpload(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	var op *dsm.OpError
+	if errors.As(err, &op) {
+		return errors.New(op.Message)
+	}
+	var httpErr *dsm.HTTPError
+	if errors.As(err, &httpErr) {
+		return errors.New(httpErr.Error())
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return errors.New(i18n.T("上传失败：磁盘空间不足", "Upload failed: not enough disk space"))
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return errors.New(i18n.T("上传失败：没有读取这个文件的权限", "Upload failed: this file cannot be read"))
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New(i18n.T("上传失败：找不到这个文件", "Upload failed: this file cannot be found"))
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New(i18n.T("上传失败：超时", "Upload failed: timed out"))
+	}
+	if errors.Is(err, dsm.ErrInvalidJSON) {
+		return errors.New(i18n.T("上传失败：群晖返回的内容无法识别", "Upload failed: the NAS returned an unreadable response"))
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if netErr != nil && netErr.Timeout() {
+			return errors.New(i18n.T("上传失败：超时", "Upload failed: timed out"))
+		}
+		return errors.New(i18n.T("上传失败：网络中断", "Upload failed: the connection dropped"))
+	}
+	return errors.New(i18n.T("上传失败", "Upload failed"))
 }
 
 // CreateFolder makes one folder inside parent. "/" is rejected: that view is
